@@ -5,7 +5,7 @@ lab-recorder-python = { git = "https://github.com/CommanderPho/lab-recorder-pyth
 {%- if 'whisper-timestamped' in include_deps %}
 whisper-timestamped = { git = "https://github.com/CommanderPho/whisper-timestamped.git", rev='develop' }
 {%- endif %}
-{%- if 'phopylslhelper' in include_deps %}
+{%- if 'phopylslhelper' in include_deps or 'phopymnehelper' in include_deps %}
 phopylslhelper = { git = "https://github.com/PhoPersonalOrg/phopylslhelper.git", rev='develop' }
 {%- endif %}
 {%- if 'phopymnehelper' in include_deps %}

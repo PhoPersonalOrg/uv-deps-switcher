@@ -20,6 +20,27 @@ except ImportError:
 from .config import find_config_file, get_default_github_username, get_github_username_from_env, get_github_username_from_git_config, get_group_repos, list_groups, load_config
 
 
+# Transitive deps that need explicit [tool.uv.sources] overrides in release mode
+# when a parent package is installed from git with local path sources in its pyproject.
+TRANSITIVE_SOURCE_OVERRIDES: Dict[str, List[str]] = {
+    "phopymnehelper": ["phopylslhelper"],
+}
+
+
+def expand_include_deps(deps: Set[str]) -> Set[str]:
+    """Add transitive source overrides required by the given direct dependencies."""
+    expanded = set(deps)
+    changed = True
+    while changed:
+        changed = False
+        for dep in list(expanded):
+            for transitive in TRANSITIVE_SOURCE_OVERRIDES.get(dep, []):
+                if transitive not in expanded:
+                    expanded.add(transitive)
+                    changed = True
+    return expanded
+
+
 class PackageTemplateLoader(BaseLoader):
     """Jinja2 template loader that loads from package resources."""
     
@@ -792,7 +813,9 @@ def deploy_templates(project_path: Path, dry_run: bool = False) -> bool:
     if not include_deps:
         print("Warning: No matching dependencies found. Using all sources.", file=sys.stderr)
         include_deps = set(sources.keys()) if sources else dependencies
-    
+
+    include_deps = expand_include_deps(include_deps)
+
     # Generate templates using Jinja2
     dev_template = generate_dev_template(include_deps, project_path)
     external_template = generate_external_template(include_deps, project_path)

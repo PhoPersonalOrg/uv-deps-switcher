@@ -165,6 +165,16 @@ This command:
 4. Generates release templates (with git URLs inferred from local repos)
 5. Writes both templates to the `templating/` directory
 
+### Transitive Source Overrides
+
+Some packages declare local `path` sources for their own dependencies (e.g. `phopymnehelper` → `phopylslhelper`). When the parent is installed from git, uv mis-resolves those paths as subdirectories of the git checkout.
+
+`deploy-templates` automatically adds known transitive overrides to generated release fragments. Today:
+
+- `phopymnehelper` → also emits `phopylslhelper` git source
+
+Consumers should keep these overrides in `pyproject_template_release.toml_fragment` even when `phopylslhelper` is not a direct `[project.dependencies]` entry. Upstream libraries should also commit release-mode `pyproject.toml` files (git URLs, not local paths) for dependencies that are separate repositories.
+
 ### Auto-Clone Missing Dependencies
 
 When switching to dev mode, if any local dependency paths don't exist, the tool will offer to clone them from GitHub. Clone URLs come from the release template when present; for dependencies with no `git` URL in the release template, the tool builds a fallback URL (`https://github.com/<username>/<repo>.git`, where `<repo>` is the last path component of the dev path) using a username resolved from the following priority chain:

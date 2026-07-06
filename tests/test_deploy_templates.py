@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from uv_deps_switcher.main import deploy_templates
+from uv_deps_switcher.main import deploy_templates, expand_include_deps
 
 FRAGMENT_NAMES = (
     "pyproject_template_dev.toml_fragment",
@@ -171,6 +171,28 @@ class DeployTemplatesTests(unittest.TestCase):
             self.assertTrue(result)
             dev_content = (project_path / "templating" / FRAGMENT_NAMES[0]).read_text(encoding="utf-8")
             self.assertIn("phopylslhelper", dev_content)
+
+    def test_expand_include_deps_adds_transitive_overrides(self) -> None:
+        expanded = expand_include_deps({"phopymnehelper"})
+        self.assertIn("phopylslhelper", expanded)
+
+    def test_deploy_templates_includes_transitive_phopylslhelper_for_phopymnehelper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project_path = Path(tmp) / "ExampleProject"
+            _write_pyproject(
+                project_path,
+                dependencies=["phopymnehelper"],
+                sources={"phopymnehelper": {"git": "https://github.com/CommanderPho/PhoPyMNEHelper.git"}},
+            )
+
+            result = deploy_templates(project_path)
+
+            self.assertTrue(result)
+            release_content = (
+                project_path / "templating" / FRAGMENT_NAMES[2]
+            ).read_text(encoding="utf-8")
+            self.assertIn("phopylslhelper", release_content)
+            self.assertIn("phopymnehelper", release_content)
 
 
 if __name__ == "__main__":
