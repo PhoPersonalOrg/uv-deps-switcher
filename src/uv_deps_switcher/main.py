@@ -937,74 +937,200 @@ def ensure_workspace_fragment(repo_path: Path, dry_run: bool = False, path_prefi
     return content
 
 
-def switch_repos(repos: List[Path], mode: str, dry_run: bool = False, auto_yes: bool = False, no_clone: bool = False, path_prefix_override: Optional[str] = None, replace_repos: bool = False, cleanup_external: bool = False) -> int:
-    """Switch dependencies for a list of repos."""
-    success_count = 0
+def read_mode_template(
+    repo_path: Path,
+    mode: str,
+    *,
+    dry_run: bool = False,
+    path_prefix_override: Optional[str] = None,
+    auto_deploy: bool = False,
+) -> Optional[str]:
+    """Read the template for *mode*, optionally deploying templates first."""
+    if mode == "workspace":
+        content = ensure_workspace_fragment(
+            repo_path, dry_run=dry_run, path_prefix_override=path_prefix_override
+        )
+    else:
+        content = read_template(repo_path, mode, path_prefix_override=path_prefix_override)
+
+    if content is not None or not auto_deploy:
+        return content
+
+    pyproject_path = repo_path / "pyproject.toml"
+    if not pyproject_path.exists():
+        return None
+
+    print(f"  Deploying templates to {repo_path.name} (required for {mode} mode)...")
+    if not deploy_templates(repo_path, dry_run=dry_run):
+        if mode not in BUILTIN_MODES:
+            print(
+                f"  Warning: Could not deploy templates for custom mode '{mode}' on {repo_path.name}",
+                file=sys.stderr,
+            )
+        return None
+
+    if mode == "workspace":
+        return ensure_workspace_fragment(
+            repo_path, dry_run=dry_run, path_prefix_override=path_prefix_override
+        )
+    return read_template(repo_path, mode, path_prefix_override=path_prefix_override)
+
+
+def collect_local_dependency_paths(
+    repo_path: Path,
+    template_content: str,
+    *,
+    dry_run: bool = False,
+) -> List[Path]:
+    """Return local dependency repo paths referenced by a dev-like template."""
+    dep_paths: List[Path] = []
+    for _dep_name, rel_path in extract_dev_paths(template_content).items():
+        abs_path = resolve_dependency_path(repo_path, rel_path)
+        if dry_run:
+            dep_paths.append(abs_path)
+        elif abs_path.exists() and (abs_path / "pyproject.toml").exists():
+            dep_paths.append(abs_path)
+    return dep_paths
+
+
+def switch_single_repo(
+    repo_path: Path,
+    mode: str,
+    *,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    no_clone: bool = False,
+    path_prefix_override: Optional[str] = None,
+    replace_repos: bool = False,
+    cleanup_external: bool = False,
+    auto_deploy: bool = False,
+) -> Tuple[bool, List[Path]]:
+    """Switch one repo to *mode*. Returns (success, local_dependency_paths)."""
+    repo_name = repo_path.name
+    print(f"Processing {repo_name}...")
+
+    template_content = read_mode_template(
+        repo_path,
+        mode,
+        dry_run=dry_run,
+        path_prefix_override=path_prefix_override,
+        auto_deploy=auto_deploy,
+    )
+
+    if template_content is None:
+        print(f"  Error: Could not read template for {repo_name}", file=sys.stderr)
+        return False, []
+
+    pyproject_path = repo_path / "pyproject.toml"
+    if not pyproject_path.exists():
+        print(f"  Warning: {pyproject_path} does not exist, skipping", file=sys.stderr)
+        return False, []
+
+    dev_like = is_dev_like_mode(mode, repo_path, path_prefix_override=path_prefix_override)
+
+    if dev_like:
+        release_template = read_template(repo_path, "release", path_prefix_override=path_prefix_override)
+        if release_template:
+            default_username = get_default_github_username()
+            deps_ready = check_and_clone_missing_deps(
+                repo_path,
+                template_content,
+                release_template,
+                dry_run=dry_run,
+                auto_yes=auto_yes,
+                no_clone=no_clone,
+                default_github_username=default_username,
+                replace_repos=replace_repos,
+            )
+            if not deps_ready:
+                print(f"  Error: Failed to clone dependencies for {repo_name}", file=sys.stderr)
+                return False, []
+
+    if not update_pyproject_sources(pyproject_path, template_content, dry_run=dry_run):
+        print(f"  Error: Failed to update {repo_name}", file=sys.stderr)
+        return False, []
+
+    if not dry_run:
+        print(f"  Updated {repo_name} to {mode} mode")
+
+    if cleanup_external and mode != "external":
+        external_template = read_template(repo_path, "external", path_prefix_override=path_prefix_override)
+        if external_template:
+            for _dep_name, rel_path in extract_dev_paths(external_template).items():
+                abs_path = resolve_dependency_path(repo_path, rel_path)
+                if abs_path.exists() and abs_path.is_dir():
+                    if dry_run:
+                        print(f"  [DRY RUN] Would remove {abs_path}")
+                    else:
+                        shutil.rmtree(abs_path)
+                        print(f"  Removed {abs_path}")
+
+    local_dep_paths: List[Path] = []
+    if dev_like:
+        local_dep_paths = collect_local_dependency_paths(
+            repo_path, template_content, dry_run=dry_run
+        )
+
+    return True, local_dep_paths
+
+
+def switch_repos(
+    repos: List[Path],
+    mode: str,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    no_clone: bool = False,
+    path_prefix_override: Optional[str] = None,
+    replace_repos: bool = False,
+    cleanup_external: bool = False,
+    no_recursive: bool = False,
+) -> int:
+    """Switch dependencies for a list of repos, recursively for dev-like modes."""
     fail_count = 0
+    recursive = not no_recursive and any(
+        is_dev_like_mode(mode, repo, path_prefix_override=path_prefix_override)
+        for repo in repos
+    )
 
-    for repo_path in repos:
-        repo_name = repo_path.name
-        print(f"Processing {repo_name}...")
+    visited: Set[Path] = set()
+    worklist: List[Tuple[Path, Optional[str], bool]] = [
+        (repo, path_prefix_override, False) for repo in repos
+    ]
 
-        if mode == "workspace":
-            template_content = ensure_workspace_fragment(repo_path, dry_run=dry_run, path_prefix_override=path_prefix_override)
-        else:
-            template_content = read_template(repo_path, mode, path_prefix_override=path_prefix_override)
+    while worklist:
+        repo_path, prefix, is_nested = worklist.pop(0)
+        repo_key = repo_path.resolve()
+        if repo_key in visited:
+            continue
+        visited.add(repo_key)
 
-        if template_content is None:
-            print(f"  Error: Could not read template for {repo_name}", file=sys.stderr)
+        ok, local_dep_paths = switch_single_repo(
+            repo_path,
+            mode,
+            dry_run=dry_run,
+            auto_yes=auto_yes,
+            no_clone=no_clone,
+            path_prefix_override=prefix,
+            replace_repos=replace_repos,
+            cleanup_external=cleanup_external,
+            auto_deploy=is_nested,
+        )
+        if not ok:
             fail_count += 1
             continue
 
-        pyproject_path = repo_path / "pyproject.toml"
-        if not pyproject_path.exists():
-            print(f"  Warning: {pyproject_path} does not exist, skipping", file=sys.stderr)
-            fail_count += 1
+        if not recursive:
             continue
 
-        # For dev-like modes (built-in 'dev' or custom modes with local paths),
-        # check for missing dependencies and offer to clone them.
-        if is_dev_like_mode(mode, repo_path, path_prefix_override=path_prefix_override):
-            release_template = read_template(repo_path, "release", path_prefix_override=path_prefix_override)
-            if release_template:
-                default_username = get_default_github_username()
-                deps_ready = check_and_clone_missing_deps(
-                    repo_path,
-                    template_content,
-                    release_template,
-                    dry_run=dry_run,
-                    auto_yes=auto_yes,
-                    no_clone=no_clone,
-                    default_github_username=default_username,
-                    replace_repos=replace_repos,
-                )
-                if not deps_ready:
-                    print(f"  Error: Failed to clone dependencies for {repo_name}", file=sys.stderr)
-                    fail_count += 1
-                    continue
-
-        if update_pyproject_sources(pyproject_path, template_content, dry_run=dry_run):
-            if not dry_run:
-                print(f"  Updated {repo_name} to {mode} mode")
-
-            if cleanup_external and mode != "external":
-                external_template = read_template(repo_path, "external", path_prefix_override=path_prefix_override)
-                if external_template:
-                    dev_paths = extract_dev_paths(external_template)
-                    for dep_name, rel_path in dev_paths.items():
-                        abs_path = resolve_dependency_path(repo_path, rel_path)
-                        if abs_path.exists() and abs_path.is_dir():
-                            if dry_run:
-                                print(f"  [DRY RUN] Would remove {abs_path}")
-                            else:
-                                import shutil
-                                shutil.rmtree(abs_path)
-                                print(f"  Removed {abs_path}")
-
-            success_count += 1
-        else:
-            print(f"  Error: Failed to update {repo_name}", file=sys.stderr)
-            fail_count += 1
+        for dep_path in local_dep_paths:
+            dep_key = dep_path.resolve()
+            if dep_key in visited:
+                continue
+            if mode == "external":
+                nested_prefix = dep_path.parent.resolve().as_posix()
+            else:
+                nested_prefix = prefix
+            worklist.append((dep_path, nested_prefix, True))
 
     return fail_count
 
@@ -1152,6 +1278,14 @@ Examples:
             "Sets the base directory for local dependency paths and clone targets."
         )
     )
+    parser.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help=(
+            "Do not recursively switch cloned dependency repos to the same mode "
+            "(dev-like modes only)"
+        ),
+    )
     
     args = parser.parse_args()
 
@@ -1285,6 +1419,7 @@ Examples:
         path_prefix_override=args.checkout_dest,
         replace_repos=args.replace_repos,
         cleanup_external=args.cleanup_external,
+        no_recursive=args.no_recursive,
     )
     
     if fail_count > 0:

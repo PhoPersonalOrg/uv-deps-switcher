@@ -201,6 +201,22 @@ Processing my-project...
 
 Use `--no-clone` to skip this prompt and handle missing dependencies manually.
 
+### Recursive Switching (dev-like modes)
+
+When switching to a dev-like mode (`dev`, `external`, or a custom mode whose template uses local `path =` entries), the tool also switches every cloned dependency repo to the same mode. This keeps all `pyproject.toml` files in the checkout tree pointing at the same local editable sources, avoiding uv conflicts such as a parent repo using `./EXTERNAL/PhoPyLSLhelper` while a nested repo still references `git+https://...`.
+
+For `external` mode, each nested repo gets an absolute checkout prefix equal to the shared checkout directory (e.g. `./EXTERNAL` resolved to an absolute path), so sibling dependencies resolve to identical paths.
+
+Nested repos without templating files get templates deployed automatically before switching. Use `--no-recursive` to switch only the requested repo(s).
+
+```bash
+# Switch pyPhoTimeline and all EXTERNAL checkouts to external mode
+uv-deps-switcher external --checkout-dest ./EXTERNAL
+
+# Switch only the top-level repo, leave nested checkouts unchanged
+uv-deps-switcher external --checkout-dest ./EXTERNAL --no-recursive
+```
+
 ### Additional Options
 
 ```bash
@@ -215,6 +231,9 @@ uv-deps-switcher dev --group main --dry-run
 
 # Skip auto-clone prompts for missing dependencies
 uv-deps-switcher dev --no-clone
+
+# Skip recursive switching of cloned dependency repos (dev-like modes only)
+uv-deps-switcher external --checkout-dest ./EXTERNAL --no-recursive
 
 # List available groups
 uv-deps-switcher list-groups
