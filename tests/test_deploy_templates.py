@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from uv_deps_switcher.main import deploy_templates, expand_include_deps
+from tests.test_git import _init_test_repo
 
 FRAGMENT_NAMES = (
     "pyproject_template_dev.toml_fragment",
@@ -193,6 +194,29 @@ class DeployTemplatesTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("phopylslhelper", release_content)
             self.assertIn("phopymnehelper", release_content)
+
+    def test_deploy_release_infers_git_from_local_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dep_path = root / "PhoPyLSLhelper"
+            remote_url = "https://github.com/example/PhoPyLSLhelper.git"
+            _init_test_repo(dep_path, remote_url, "develop")
+
+            project_path = root / "ExampleProject"
+            _write_pyproject(
+                project_path,
+                dependencies=["phopylslhelper"],
+                sources={"phopylslhelper": {"path": "../PhoPyLSLhelper", "editable": True}},
+            )
+
+            result = deploy_templates(project_path)
+
+            self.assertTrue(result)
+            release_content = (
+                project_path / "templating" / FRAGMENT_NAMES[2]
+            ).read_text(encoding="utf-8")
+            self.assertIn(f'git = "{remote_url}"', release_content)
+            self.assertIn("rev = 'develop'", release_content)
 
 
 if __name__ == "__main__":

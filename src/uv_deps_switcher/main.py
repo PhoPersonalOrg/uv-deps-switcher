@@ -18,6 +18,7 @@ except ImportError:
     import tomli as tomllib
 
 from .config import find_config_file, get_default_github_username, get_github_username_from_env, get_github_username_from_git_config, get_group_repos, list_groups, load_config
+from .git import get_git_remote_url, read_git_repo_info
 
 
 # Transitive deps that need explicit [tool.uv.sources] overrides in release mode
@@ -648,27 +649,38 @@ def read_current_sources(pyproject_path: Path) -> Dict[str, dict]:
         return {}
 
 
-def get_git_remote_url(repo_path: Path) -> Optional[str]:
-    """Get the git remote URL (origin) from a local repository path."""
-    if not repo_path.exists() or not repo_path.is_dir():
+def format_source_line(dep_name: str, spec: dict) -> str:
+    """Serialize one [tool.uv.sources] entry."""
+    parts = []
+    for key, value in spec.items():
+        if isinstance(value, bool):
+            parts.append(f"{key} = {'true' if value else 'false'}")
+        elif key == "rev":
+            parts.append(f"{key} = '{value}'")
+        else:
+            parts.append(f'{key} = "{value}"')
+    return f"{dep_name} = {{ {', '.join(parts)} }}"
+
+
+def infer_git_source_from_path(project_path: Path, dep_name: str, path_value: str) -> Optional[dict]:
+    """Infer a git source spec from a local dependency path."""
+    abs_path = resolve_dependency_path(project_path, path_value)
+    if not abs_path.exists():
         return None
-    
-    git_dir = repo_path / ".git"
-    if not git_dir.exists():
+
+    info = read_git_repo_info(abs_path)
+    if not info:
+        print(
+            f"Warning: Could not read git info for {dep_name} at {abs_path}",
+            file=sys.stderr,
+        )
         return None
-    
-    try:
-        result = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo_path, capture_output=True, text=True, timeout=10)
-        if result.returncode == 0:
-            url = result.stdout.strip()
-            # Convert SSH URLs to HTTPS if needed
-            if url.startswith("git@"):
-                # git@github.com:user/repo.git -> https://github.com/user/repo.git
-                url = re.sub(r'^git@([^:]+):', r'https://\1/', url)
-            return url
-        return None
-    except Exception:
-        return None
+
+    source: Dict[str, str] = {"git": info["remote_url"]}
+    rev = info["branch"] or info["commit"]
+    if rev:
+        source["rev"] = rev
+    return source
 
 
 def get_github_username_from_origin(repo_path: Path) -> Optional[str]:
@@ -741,9 +753,42 @@ def generate_external_template(include_deps: Set[str], project_path: Optional[Pa
     )
 
 
-def generate_release_template(include_deps: Set[str], project_path: Optional[Path] = None) -> str:
-    """Generate release template fragment using Jinja2 template."""
-    return render_template("pyproject_template_release.toml_fragment.j2", include_deps, project_path)
+def generate_release_template(
+    include_deps: Set[str],
+    project_path: Optional[Path] = None,
+    sources: Optional[Dict[str, dict]] = None,
+) -> str:
+    """Generate release template fragment using Jinja2 template or inferred git sources."""
+    if sources is None or project_path is None:
+        return render_template("pyproject_template_release.toml_fragment.j2", include_deps, project_path)
+
+    lines = ["[tool.uv.sources]"]
+    for dep in sorted(include_deps):
+        spec: Optional[dict] = None
+        source_config = sources.get(dep)
+        if isinstance(source_config, dict):
+            if "path" in source_config:
+                spec = infer_git_source_from_path(project_path, dep, source_config["path"])
+            elif "git" in source_config:
+                spec = {"git": source_config["git"]}
+                rev = source_config.get("rev")
+                if isinstance(rev, str):
+                    spec["rev"] = rev
+
+        if spec is None:
+            static_fragment = render_template(
+                "pyproject_template_release.toml_fragment.j2",
+                {dep},
+                project_path,
+            )
+            for line in static_fragment.strip().split("\n"):
+                stripped = line.strip()
+                if stripped and not stripped.startswith("["):
+                    lines.append(line)
+        else:
+            lines.append(format_source_line(dep, spec))
+
+    return "\n".join(lines) + "\n"
 
 
 def generate_workspace_template(include_deps: Set[str], project_path: Optional[Path] = None) -> str:
@@ -819,7 +864,7 @@ def deploy_templates(project_path: Path, dry_run: bool = False) -> bool:
     # Generate templates using Jinja2
     dev_template = generate_dev_template(include_deps, project_path)
     external_template = generate_external_template(include_deps, project_path)
-    release_template = generate_release_template(include_deps, project_path)
+    release_template = generate_release_template(include_deps, project_path, sources=sources)
     workspace_template = generate_workspace_template(include_deps, project_path)
 
     # Show what will be created
