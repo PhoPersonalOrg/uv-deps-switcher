@@ -364,6 +364,16 @@ def is_valid_project(project_path: Path) -> bool:
     return dev_template.exists() and release_template.exists()
 
 
+def is_valid_template_file(path: Path) -> bool:
+    """A fragment is valid if it exists and starts with the [tool.uv.sources] header."""
+    if not path.is_file():
+        return False
+    try:
+        return path.read_text(encoding="utf-8").lstrip().startswith("[tool.uv.sources]")
+    except Exception:
+        return False
+
+
 def find_projects_with_templating(workspace_root: Path) -> List[Path]:
     """Find all projects that have templating folders with both dev and release templates."""
     projects = []
@@ -830,7 +840,7 @@ def generate_workspace_fragment_from_templates(project_path: Path, path_prefix_o
     return "\n".join(output_lines) + "\n"
 
 
-def deploy_templates(project_path: Path, dry_run: bool = False) -> bool:
+def deploy_templates(project_path: Path, dry_run: bool = False, force: bool = False) -> bool:
     """Deploy template fragments to a project based on its current dependencies and sources."""
     pyproject_path = project_path / "pyproject.toml"
     
@@ -871,12 +881,30 @@ def deploy_templates(project_path: Path, dry_run: bool = False) -> bool:
     print(f"Deploying templates to {project_path.name}...")
     print(f"  Dependencies to include: {', '.join(sorted(include_deps))}")
 
+    templating_dir = project_path / "templating"
+    fragment_plan = [
+        (templating_dir / "pyproject_template_dev.toml_fragment", dev_template),
+        (templating_dir / "pyproject_template_external.toml_fragment", external_template),
+        (templating_dir / "pyproject_template_release.toml_fragment", release_template),
+        (templating_dir / "pyproject_template_workspace.toml_fragment", workspace_template),
+    ]
+
+    def _fragment_action(path: Path) -> str:
+        if is_valid_template_file(path):
+            return "overwrite" if force else "skip"
+        return "create"
+
     if dry_run:
-        print("\n[DRY RUN] Would create:")
-        print(f"  templating/pyproject_template_dev.toml_fragment")
-        print(f"  templating/pyproject_template_external.toml_fragment")
-        print(f"  templating/pyproject_template_release.toml_fragment")
-        print(f"  templating/pyproject_template_workspace.toml_fragment")
+        print("\n[DRY RUN]")
+        for path, content in fragment_plan:
+            action = _fragment_action(path)
+            rel_path = path.relative_to(project_path)
+            if action == "skip":
+                print(f"  Would skip {rel_path} (already valid)")
+            elif action == "overwrite":
+                print(f"  Would overwrite {rel_path}")
+            else:
+                print(f"  Would create {rel_path}")
         print("\nDev template content:")
         print(dev_template)
         print("External template content:")
@@ -888,24 +916,23 @@ def deploy_templates(project_path: Path, dry_run: bool = False) -> bool:
         return True
 
     # Create templating directory if it doesn't exist
-    templating_dir = project_path / "templating"
     templating_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write templates
-    dev_path = templating_dir / "pyproject_template_dev.toml_fragment"
-    external_path = templating_dir / "pyproject_template_external.toml_fragment"
-    release_path = templating_dir / "pyproject_template_release.toml_fragment"
-    workspace_path = templating_dir / "pyproject_template_workspace.toml_fragment"
-
+    skipped_count = 0
     try:
-        dev_path.write_text(dev_template, encoding="utf-8")
-        external_path.write_text(external_template, encoding="utf-8")
-        release_path.write_text(release_template, encoding="utf-8")
-        workspace_path.write_text(workspace_template, encoding="utf-8")
-        print(f"  Created {dev_path}")
-        print(f"  Created {external_path}")
-        print(f"  Created {release_path}")
-        print(f"  Created {workspace_path}")
+        for path, content in fragment_plan:
+            action = _fragment_action(path)
+            if action == "skip":
+                print(f"  Skipped {path} (existing valid template)")
+                skipped_count += 1
+                continue
+            path.write_text(content, encoding="utf-8")
+            if action == "overwrite":
+                print(f"  Overwrote {path}")
+            else:
+                print(f"  Created {path}")
+        if skipped_count:
+            print("Hint: Re-run with --force to overwrite existing valid templates.", file=sys.stderr)
         return True
     except Exception as e:
         print(f"Error writing templates: {e}", file=sys.stderr)
@@ -1177,7 +1204,7 @@ def main():
             print("Error: No pyproject.toml found in current directory", file=sys.stderr)
             return 1
         
-        if deploy_templates(cwd, dry_run=deploy_args.dry_run):
+        if deploy_templates(cwd, dry_run=deploy_args.dry_run, force=deploy_args.yes):
             if not deploy_args.dry_run:
                 print("\nSuccessfully deployed templates!")
             return 0
@@ -1331,7 +1358,7 @@ Examples:
                 response = input(f"{deploy_prompt}? [y/N]: ")
                 should_deploy = response.lower() in ["y", "yes"]
             if should_deploy:
-                if deploy_templates(cwd, dry_run=args.dry_run):
+                if deploy_templates(cwd, dry_run=args.dry_run, force=args.yes):
                     if args.dry_run:
                         print("Hint: Re-run without --dry-run to create templates, then run your switch command again.", file=sys.stderr)
                         return 1

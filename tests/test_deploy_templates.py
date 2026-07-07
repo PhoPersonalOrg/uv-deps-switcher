@@ -218,6 +218,58 @@ class DeployTemplatesTests(unittest.TestCase):
             self.assertIn(f'git = "{remote_url}"', release_content)
             self.assertIn("rev = 'develop'", release_content)
 
+    def test_deploy_templates_skips_existing_valid_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project_path = self._minimal_project(tmp)
+            templating_dir = project_path / "templating"
+            templating_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = "[tool.uv.sources]\n# keep me\n"
+            dev_path = templating_dir / FRAGMENT_NAMES[0]
+            dev_path.write_text(sentinel, encoding="utf-8")
+
+            result = deploy_templates(project_path)
+
+            self.assertTrue(result)
+            self.assertEqual(dev_path.read_text(encoding="utf-8"), sentinel)
+            for name in FRAGMENT_NAMES[1:]:
+                fragment_path = templating_dir / name
+                self.assertTrue(fragment_path.is_file(), msg=f"missing {name}")
+                content = fragment_path.read_text(encoding="utf-8")
+                self.assertTrue(content.startswith("[tool.uv.sources]"), msg=f"{name} missing header")
+
+    def test_deploy_templates_force_overwrites_existing_valid_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project_path = self._minimal_project(tmp)
+            templating_dir = project_path / "templating"
+            templating_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = "[tool.uv.sources]\n# keep me\n"
+            dev_path = templating_dir / FRAGMENT_NAMES[0]
+            dev_path.write_text(sentinel, encoding="utf-8")
+
+            result = deploy_templates(project_path, force=True)
+
+            self.assertTrue(result)
+            dev_content = dev_path.read_text(encoding="utf-8")
+            self.assertNotEqual(dev_content, sentinel)
+            self.assertIn("phopylslhelper", dev_content)
+
+    def test_deploy_templates_rewrites_invalid_existing_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project_path = self._minimal_project(tmp)
+            templating_dir = project_path / "templating"
+            templating_dir.mkdir(parents=True, exist_ok=True)
+            invalid = "# not a valid template\n"
+            dev_path = templating_dir / FRAGMENT_NAMES[0]
+            dev_path.write_text(invalid, encoding="utf-8")
+
+            result = deploy_templates(project_path)
+
+            self.assertTrue(result)
+            dev_content = dev_path.read_text(encoding="utf-8")
+            self.assertNotEqual(dev_content, invalid)
+            self.assertTrue(dev_content.startswith("[tool.uv.sources]"))
+            self.assertIn("phopylslhelper", dev_content)
+
 
 if __name__ == "__main__":
     unittest.main()
