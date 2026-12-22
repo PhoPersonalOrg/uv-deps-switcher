@@ -102,12 +102,37 @@ def resolve_dependency_path(project_path: Path, path_value: str) -> Path:
     return (project_path / path_value).resolve()
 
 
+def _dir_is_empty(path: Path) -> bool:
+    """Return True when *path* is an existing empty directory."""
+    try:
+        next(path.iterdir())
+        return False
+    except StopIteration:
+        return True
+    except OSError:
+        return False
+
+
+def destination_is_ready(path: Path) -> bool:
+    """Return True when *path* is a usable local dependency checkout.
+
+    Missing paths, broken symlinks, files, and empty directories are not ready.
+    """
+    if path.is_symlink():
+        return path.exists()
+    if not path.exists() or path.is_file():
+        return False
+    if path.is_dir():
+        return not _dir_is_empty(path)
+    return False
+
+
 def find_missing_dependencies(project_path: Path, dev_paths: Dict[str, str]) -> List[Tuple[str, str]]:
-    """Check which local dependency paths don't exist. Returns list of (dep_name, missing_path)."""
+    """Check which local dependency paths are not ready. Returns list of (dep_name, missing_path)."""
     missing = []
     for dep_name, path_value in dev_paths.items():
         abs_path = resolve_dependency_path(project_path, path_value)
-        if not abs_path.exists():
+        if not destination_is_ready(abs_path):
             missing.append((dep_name, path_value))
     return missing
 
@@ -124,6 +149,24 @@ def is_commit_sha(rev: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-fA-F]{7,40}", rev))
 
 
+def _cleanup_failed_clone(target_path: Path, *, created_target: bool, reused_empty_dir: bool) -> None:
+    """Remove leftover files from a failed clone so a later retry can succeed."""
+    try:
+        if created_target and target_path.exists():
+            if target_path.is_dir() and not target_path.is_symlink():
+                shutil.rmtree(target_path)
+            else:
+                target_path.unlink()
+        elif reused_empty_dir and target_path.is_dir():
+            for child in target_path.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+    except Exception as e:
+        print(f"    Warning: Could not clean up failed clone at {target_path}: {e}", file=sys.stderr)
+
+
 def clone_dependency(git_url: str, target_path: Path, rev: Optional[str] = None, dry_run: bool = False, replace_existing: bool = False) -> bool:
     """Clone a git repository to the specified path."""
     clone_rev = normalize_clone_rev(rev) if rev else None
@@ -133,17 +176,27 @@ def clone_dependency(git_url: str, target_path: Path, rev: Optional[str] = None,
         clone_command = ["git", "clone", "--branch", clone_rev, git_url, str(target_path)]
 
     target_exists = target_path.exists() or target_path.is_symlink()
+    reused_empty_dir = (
+        target_path.exists()
+        and target_path.is_dir()
+        and not target_path.is_symlink()
+        and _dir_is_empty(target_path)
+    )
 
     if dry_run:
         rev_msg = f" at {clone_rev}" if clone_rev else ""
-        if replace_existing and target_exists:
+        if replace_existing and target_exists and not reused_empty_dir:
             print(f"    [DRY RUN] Would remove {target_path}")
         print(f"    [DRY RUN] Would clone {git_url}{rev_msg} to {target_path}")
         if checkout_after_clone:
             print(f"    [DRY RUN] Would checkout {checkout_after_clone} in {target_path}")
         return True
+
+    if target_path.exists() and target_path.is_file():
+        print(f"    Error: {target_path} exists and is a file, cannot clone", file=sys.stderr)
+        return False
     
-    if target_exists:
+    if target_exists and not reused_empty_dir:
         if replace_existing:
             try:
                 print(f"    Removing existing checkout at {target_path}...")
@@ -157,26 +210,40 @@ def clone_dependency(git_url: str, target_path: Path, rev: Optional[str] = None,
         else:
             print(f"    Warning: {target_path} already exists, skipping clone", file=sys.stderr)
             return True
-    
+
+    created_target = not target_path.exists()
     try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         rev_msg = f" at {clone_rev}" if clone_rev else ""
         print(f"    Cloning {git_url}{rev_msg}...")
         result = subprocess.run(clone_command, capture_output=True, text=True, timeout=300)
         if result.returncode != 0:
             print(f"    Error cloning: {result.stderr}", file=sys.stderr)
+            _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
             return False
         if checkout_after_clone:
             checkout_result = subprocess.run(["git", "-C", str(target_path), "checkout", checkout_after_clone], capture_output=True, text=True, timeout=120)
             if checkout_result.returncode != 0:
                 print(f"    Error checking out {checkout_after_clone}: {checkout_result.stderr}", file=sys.stderr)
+                _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
                 return False
+        if not destination_is_ready(target_path):
+            print(f"    Error: Clone finished but {target_path} is not a usable checkout", file=sys.stderr)
+            _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
+            return False
         print(f"    Cloned to {target_path}")
         return True
+    except FileNotFoundError:
+        print("    Error: git executable not found. Install Git and retry.", file=sys.stderr)
+        _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
+        return False
     except subprocess.TimeoutExpired:
         print(f"    Error: Clone timed out after 5 minutes", file=sys.stderr)
+        _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
         return False
     except Exception as e:
         print(f"    Error cloning: {e}", file=sys.stderr)
+        _cleanup_failed_clone(target_path, created_target=created_target, reused_empty_dir=reused_empty_dir)
         return False
 
 
@@ -261,6 +328,313 @@ def check_and_clone_missing_deps(project_path: Path, dev_template: str, release_
             all_success = False
     
     return all_success
+
+
+def _is_self_path(path_value: str) -> bool:
+    """Return True when *path_value* refers to the current project."""
+    normalized = path_value.replace("\\", "/").rstrip("/")
+    return normalized in {".", ""}
+
+
+def extract_pyproject_paths(pyproject_path: Path) -> Dict[str, str]:
+    """Extract local path sources from pyproject.toml. Returns {dep_name: local_path}."""
+    sources = read_current_sources(pyproject_path)
+    paths: Dict[str, str] = {}
+    for dep_name, config in sources.items():
+        path_value: Optional[str] = None
+        if isinstance(config, dict) and isinstance(config.get("path"), str):
+            path_value = config["path"]
+        elif isinstance(config, list):
+            for item in config:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    path_value = item["path"]
+                    break
+        if path_value and not _is_self_path(path_value):
+            paths[dep_name] = path_value
+    return paths
+
+
+def collect_git_sources_from_templates(project_path: Path) -> Dict[str, Tuple[str, Optional[str]]]:
+    """Collect git sources from templating fragments, preferring the release fragment."""
+    templating_dir = project_path / "templating"
+    git_sources: Dict[str, Tuple[str, Optional[str]]] = {}
+    if not templating_dir.is_dir():
+        return git_sources
+
+    fragments: List[Path] = []
+    release_fragment = templating_dir / "pyproject_template_release.toml_fragment"
+    if release_fragment.is_file():
+        fragments.append(release_fragment)
+
+    prefix = "pyproject_template_"
+    suffix = ".toml_fragment"
+    for fragment in sorted(templating_dir.iterdir()):
+        if not fragment.is_file():
+            continue
+        name = fragment.name
+        if name.startswith(prefix) and name.endswith(suffix) and fragment != release_fragment:
+            fragments.append(fragment)
+
+    for fragment in fragments:
+        try:
+            content = fragment.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for dep_name, spec in extract_git_sources(content).items():
+            if dep_name not in git_sources:
+                git_sources[dep_name] = spec
+    return git_sources
+
+
+def _git_source_from_config(config: object) -> Optional[Tuple[str, Optional[str]]]:
+    """Return (git_url, rev) from a uv source config dict or list of dicts."""
+    candidates = config if isinstance(config, list) else [config]
+    for item in candidates:
+        if isinstance(item, dict) and isinstance(item.get("git"), str):
+            rev = item.get("rev")
+            return item["git"], rev if isinstance(rev, str) else None
+    return None
+
+
+def collect_git_sources_for_fetch(project_path: Path) -> Dict[str, Tuple[str, Optional[str]]]:
+    """Collect git sources from templates, then fill gaps from pyproject.toml."""
+    git_sources = collect_git_sources_from_templates(project_path)
+    for dep_name, config in read_current_sources(project_path / "pyproject.toml").items():
+        if dep_name in git_sources:
+            continue
+        spec = _git_source_from_config(config)
+        if spec is not None:
+            git_sources[dep_name] = spec
+    return git_sources
+
+
+def collect_fetch_destinations(
+    project_path: Path,
+    mode: Optional[str] = None,
+    path_prefix_override: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """Return unique (dep_name, path) destinations from pyproject.toml and an optional mode template."""
+    destinations: List[Tuple[str, str]] = []
+    seen_resolved: Set[Path] = set()
+
+    def _add(dep_name: str, path_value: str) -> None:
+        if _is_self_path(path_value):
+            return
+        resolved = resolve_dependency_path(project_path, path_value)
+        if resolved in seen_resolved:
+            return
+        seen_resolved.add(resolved)
+        destinations.append((dep_name, path_value))
+
+    for dep_name, path_value in extract_pyproject_paths(project_path / "pyproject.toml").items():
+        _add(dep_name, path_value)
+
+    if mode:
+        template_content = read_template(project_path, mode, path_prefix_override=path_prefix_override)
+        if template_content is None:
+            print(
+                f"  Warning: Could not read {mode} template for {project_path.name}; "
+                "using pyproject.toml paths only",
+                file=sys.stderr,
+            )
+        else:
+            for dep_name, path_value in extract_dev_paths(template_content).items():
+                _add(dep_name, path_value)
+
+    return destinations
+
+
+def fetch_missing_deps(
+    project_path: Path,
+    destinations: List[Tuple[str, str]],
+    *,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    default_github_username: Optional[str] = None,
+) -> bool:
+    """Clone missing local dependency checkouts. Does not modify pyproject.toml."""
+    missing = [
+        (dep_name, path_value)
+        for dep_name, path_value in destinations
+        if not destination_is_ready(resolve_dependency_path(project_path, path_value))
+    ]
+    if not missing:
+        print("  No missing local dependency checkouts")
+        return True
+
+    git_sources = collect_git_sources_for_fetch(project_path)
+    effective_username = resolve_github_username(project_path, config_override=default_github_username)
+
+    print("  Missing local dependencies:")
+    cloneable: List[Tuple[str, str, str, Optional[str]]] = []
+    for dep_name, rel_path in missing:
+        if dep_name in git_sources:
+            git_url, rev = git_sources[dep_name]
+            print(f"    - {dep_name} -> {rel_path} (not found)")
+            cloneable.append((dep_name, rel_path, git_url, rev))
+        elif effective_username:
+            repo_name = Path(rel_path).name
+            fallback_url = f"https://github.com/{effective_username}/{repo_name}.git"
+            print(f"    - {dep_name} -> {rel_path} (not found, inferred from origin)")
+            cloneable.append((dep_name, rel_path, fallback_url, None))
+        else:
+            print(f"    - {dep_name} -> {rel_path} (not found, no git URL available)")
+
+    if not cloneable:
+        print("  Error: No git URLs available for missing dependencies", file=sys.stderr)
+        return False
+
+    if len(cloneable) != len(missing):
+        print("  Error: Some missing dependencies have no git URL", file=sys.stderr)
+
+    if not dry_run and not auto_yes:
+        response = input(f"\n  Clone {len(cloneable)} missing repo(s)? [y/N]: ")
+        if response.lower() not in ["y", "yes"]:
+            print("  Skipping clone...")
+            return True
+
+    all_success = True
+    for _dep_name, rel_path, git_url, rev in cloneable:
+        target_path = resolve_dependency_path(project_path, rel_path)
+        if not dry_run:
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"    Error creating {target_path.parent}: {e}", file=sys.stderr)
+                all_success = False
+                continue
+        if not clone_dependency(git_url, target_path, rev=rev, dry_run=dry_run):
+            all_success = False
+
+    if dry_run:
+        return all_success and len(cloneable) == len(missing)
+
+    unresolved = [
+        (dep_name, path_value)
+        for dep_name, path_value in missing
+        if not destination_is_ready(resolve_dependency_path(project_path, path_value))
+    ]
+    if unresolved:
+        print("  Error: Some local dependency checkouts are still missing:", file=sys.stderr)
+        for dep_name, path_value in unresolved:
+            print(f"    - {dep_name} -> {path_value}", file=sys.stderr)
+        return False
+
+    return all_success
+
+
+def fetch_single_repo(
+    repo_path: Path,
+    *,
+    mode: Optional[str] = None,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    path_prefix_override: Optional[str] = None,
+    required: bool = True,
+) -> Tuple[bool, List[Path]]:
+    """Fetch missing local dependency checkouts for one repo. Returns (success, local_dependency_paths)."""
+    repo_name = repo_path.name
+    print(f"Processing {repo_name}...")
+
+    pyproject_path = repo_path / "pyproject.toml"
+    if not pyproject_path.exists():
+        print(f"  Warning: {pyproject_path} does not exist, skipping", file=sys.stderr)
+        return (False if required else True), []
+
+    destinations = collect_fetch_destinations(
+        repo_path,
+        mode=mode,
+        path_prefix_override=path_prefix_override,
+    )
+    if not destinations:
+        print("  No local path dependencies to fetch")
+        return True, []
+
+    default_username = get_default_github_username()
+    ok = fetch_missing_deps(
+        repo_path,
+        destinations,
+        dry_run=dry_run,
+        auto_yes=auto_yes,
+        default_github_username=default_username,
+    )
+
+    local_dep_paths: List[Path] = []
+    for _dep_name, path_value in destinations:
+        abs_path = resolve_dependency_path(repo_path, path_value)
+        if dry_run:
+            local_dep_paths.append(abs_path)
+        elif abs_path.exists() and (abs_path / "pyproject.toml").exists():
+            local_dep_paths.append(abs_path)
+
+    return ok, local_dep_paths
+
+
+def fetch_repos(
+    repos: List[Path],
+    *,
+    mode: Optional[str] = None,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    path_prefix_override: Optional[str] = None,
+    no_recursive: bool = False,
+) -> int:
+    """Fetch missing local dependency checkouts for a list of repos."""
+    fail_count = 0
+    recursive = not no_recursive
+
+    visited: Set[Path] = set()
+    worklist: List[Tuple[Path, Optional[str], bool]] = [
+        (repo, path_prefix_override, False) for repo in repos
+    ]
+
+    while worklist:
+        repo_path, prefix, is_nested = worklist.pop(0)
+        repo_key = repo_path.resolve()
+        if repo_key in visited:
+            continue
+        visited.add(repo_key)
+
+        ok, local_dep_paths = fetch_single_repo(
+            repo_path,
+            mode=mode,
+            dry_run=dry_run,
+            auto_yes=auto_yes,
+            path_prefix_override=prefix,
+            required=not is_nested,
+        )
+        if not ok:
+            fail_count += 1
+            continue
+
+        if not recursive:
+            continue
+
+        for dep_path in local_dep_paths:
+            dep_key = dep_path.resolve()
+            if dep_key in visited:
+                continue
+            if not dep_path.exists():
+                continue
+            if mode == "external":
+                nested_prefix = dep_path.parent.resolve().as_posix()
+            else:
+                nested_prefix = prefix
+            worklist.append((dep_path, nested_prefix, True))
+
+    return fail_count
+
+
+def find_projects_with_pyproject(workspace_root: Path) -> List[Path]:
+    """Find workspace child directories that contain a pyproject.toml."""
+    projects: List[Path] = []
+    if not workspace_root.exists():
+        return projects
+
+    for item in workspace_root.iterdir():
+        if item.is_dir() and (item / "pyproject.toml").exists():
+            projects.append(item)
+    return projects
 
 
 def extract_source_key(line: str) -> Optional[str]:
@@ -1209,6 +1583,170 @@ def main():
                 print("\nSuccessfully deployed templates!")
             return 0
         return 1
+
+    # Handle fetch command: clone missing local dependency checkouts without switching modes
+    if len(sys.argv) > 1 and sys.argv[1] == "fetch":
+        fetch_parser = argparse.ArgumentParser(
+            prog="uv-deps-switcher fetch",
+            description=(
+                "Clone missing local dependency checkouts from git remotes found in templates. "
+                "Does not modify pyproject.toml."
+            ),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog="""
+Examples:
+  uv-deps-switcher fetch
+  uv-deps-switcher fetch dev
+  uv-deps-switcher fetch external --checkout-dest ./EXTERNAL
+  uv-deps-switcher fetch --dry-run
+  uv-deps-switcher fetch --yes
+  uv-deps-switcher fetch --no-recursive
+  uv-deps-switcher fetch --group main
+  uv-deps-switcher fetch --all
+  uv-deps-switcher fetch --repo pyPhoTimeline
+            """,
+        )
+        fetch_parser.add_argument(
+            "mode",
+            nargs="?",
+            help=(
+                "Optional mode whose template path entries are unioned with "
+                "pyproject.toml local path sources (e.g. dev, external, or a custom mode)"
+            ),
+        )
+        fetch_parser.add_argument("--group", help="Fetch missing checkouts for all repos in a defined group")
+        fetch_parser.add_argument("--all", action="store_true", help="Fetch missing checkouts for all detected repos")
+        fetch_parser.add_argument("--repo", help="Fetch missing checkouts for a single repo by name")
+        fetch_parser.add_argument("--workspace-root", type=Path, help="Explicit workspace root path")
+        fetch_parser.add_argument(
+            "-y", "--yes", "--force",
+            action="store_true",
+            dest="yes",
+            help="Skip confirmation prompts (auto-confirm all actions)",
+        )
+        fetch_parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Show what would be cloned without making changes",
+        )
+        fetch_parser.add_argument(
+            "--checkout-dest",
+            metavar="PATH",
+            help=(
+                "Override ACTIVE_DEV_PATH_PREFIX for this run (e.g. ./EXTERNAL). "
+                "Sets the base directory for local dependency paths and clone targets."
+            ),
+        )
+        fetch_parser.add_argument(
+            "--no-recursive",
+            action="store_true",
+            help="Do not recursively fetch missing checkouts of cloned dependency repos",
+        )
+        fetch_args = fetch_parser.parse_args(sys.argv[2:])
+
+        repos_to_fetch: List[Path] = []
+        if not fetch_args.all and not fetch_args.group and not fetch_args.repo:
+            cwd = Path.cwd()
+            if (cwd / "pyproject.toml").exists():
+                repos_to_fetch = [cwd]
+            else:
+                print(
+                    "Error: Must specify --group, --all, or --repo, or run from a project folder with pyproject.toml",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            if fetch_args.workspace_root:
+                workspace_root = fetch_args.workspace_root.resolve()
+            else:
+                workspace_root = find_workspace_root(Path.cwd())
+                if workspace_root is None:
+                    print("Error: Could not detect workspace root. Use --workspace-root to specify it.", file=sys.stderr)
+                    return 1
+
+            all_projects = find_projects_with_pyproject(workspace_root)
+            if not all_projects:
+                print(f"No projects with pyproject.toml found in {workspace_root}", file=sys.stderr)
+                return 1
+
+            if fetch_args.all:
+                repos_to_fetch = all_projects
+            elif fetch_args.group:
+                groups = load_config()
+                group_repos = get_group_repos(groups, fetch_args.group)
+                if group_repos is None:
+                    print(f"Error: Group '{fetch_args.group}' not found in configuration", file=sys.stderr)
+                    print("Available groups:", file=sys.stderr)
+                    list_groups(groups)
+                    return 1
+
+                for project_path in all_projects:
+                    if project_path.name in group_repos:
+                        repos_to_fetch.append(project_path)
+
+                found_repos = {p.name for p in repos_to_fetch}
+                missing_repos = set(group_repos) - found_repos
+                if missing_repos:
+                    print(
+                        f"Warning: Some repos in group '{fetch_args.group}' were not found: {', '.join(missing_repos)}",
+                        file=sys.stderr,
+                    )
+            elif fetch_args.repo:
+                for project_path in all_projects:
+                    if project_path.name == fetch_args.repo:
+                        repos_to_fetch.append(project_path)
+                        break
+                if not repos_to_fetch:
+                    print(f"Error: Repo '{fetch_args.repo}' not found", file=sys.stderr)
+                    return 1
+
+        if not repos_to_fetch:
+            print("No repos to fetch", file=sys.stderr)
+            return 1
+
+        if fetch_args.mode == "external":
+            prefix = get_active_dev_path_prefix(
+                repos_to_fetch[0],
+                override=fetch_args.checkout_dest,
+                auto_detect_absolute=True,
+            )
+            if not prefix:
+                print(
+                    "Error: fetch external requires --checkout-dest or ACTIVE_DEV_PATH_PREFIX",
+                    file=sys.stderr,
+                )
+                return 1
+
+        mode_label = f" using {fetch_args.mode} template paths" if fetch_args.mode else ""
+        print(f"Fetching missing local dependency checkouts for {len(repos_to_fetch)} repo(s){mode_label}:")
+        for repo_path in repos_to_fetch:
+            print(f"  - {repo_path.name}")
+
+        if fetch_args.dry_run:
+            print("\n[DRY RUN MODE - No changes will be made]\n")
+        elif not fetch_args.yes:
+            response = input("\nProceed? [y/N]: ")
+            if response.lower() not in ["y", "yes"]:
+                print("Cancelled")
+                return 0
+
+        print()
+        fail_count = fetch_repos(
+            repos_to_fetch,
+            mode=fetch_args.mode,
+            dry_run=fetch_args.dry_run,
+            auto_yes=True,
+            path_prefix_override=fetch_args.checkout_dest,
+            no_recursive=fetch_args.no_recursive,
+        )
+
+        if fail_count > 0:
+            return 1
+
+        if not fetch_args.dry_run:
+            print(f"\nSuccessfully fetched missing checkouts for {len(repos_to_fetch)} repo(s)")
+
+        return 0
     
     # Collect custom modes from cwd so we can show them in help text.
     _cwd_for_modes = Path.cwd()
@@ -1235,6 +1773,8 @@ Examples:
   uv-deps-switcher list-modes                       # List built-in and custom modes
   uv-deps-switcher deploy-templates                 # Deploy templates to current project
   uv-deps-switcher --deploy-templates               # Deploy templates to current project
+  uv-deps-switcher fetch                            # Clone missing local path dependency checkouts
+  uv-deps-switcher fetch external --checkout-dest ./EXTERNAL
         """
     )
 

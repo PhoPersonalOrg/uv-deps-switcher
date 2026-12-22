@@ -1,6 +1,6 @@
 # UV Dependency Switcher
 
-A Python package that automatically switches UV dependency sources between dev (local editable paths) and release (git URLs) configurations across multiple related projects.
+A Python package that switches UV dependency sources between dev (local editable paths) and release (git URLs) configurations across related projects, and can clone missing local dependency checkouts so those path sources resolve.
 
 ## Installation
 
@@ -52,12 +52,14 @@ Set `default_github_username` to override all automatic detection (e.g. for a fi
 
 ### Project Requirements
 
-Projects must have:
+Mode switching requires:
 - A `templating/` directory containing:
   - `pyproject_template_dev.toml_fragment` - Dev mode template (local editable paths)
   - `pyproject_template_release.toml_fragment` - Release mode template (git URLs)
   - *(optional)* Any additional `pyproject_template_<name>.toml_fragment` files are automatically detected as **custom modes** named `<name>` (e.g. `pyproject_template_kdiba.toml_fragment` → mode `kdiba`).
 - Add `templating/uv_deps_switcher/backups/` to your repo's `.gitignore` so pyproject.toml backups are not committed (the tool does this automatically on first run).
+
+`uv-deps-switcher fetch` only needs a `pyproject.toml`. Templates improve clone URL lookup, but fetch can fall back to git sources already in `pyproject.toml` or to the GitHub username chain below.
 
 #### Custom Modes
 
@@ -162,8 +164,10 @@ This command:
 1. Reads the current `[tool.uv.sources]` section from `pyproject.toml`
 2. Filters sources to only include dependencies listed in `[project.dependencies]`
 3. Generates dev templates (with local editable paths)
-4. Generates release templates (with git URLs inferred from local repos)
-5. Writes both templates to the `templating/` directory
+4. Generates external templates (with checkout-prefix local paths)
+5. Generates release templates (with git URLs inferred from local repos)
+6. Generates workspace templates (`workspace = true` for local path deps)
+7. Writes those fragments to the `templating/` directory
 
 ### Transitive Source Overrides
 
@@ -201,6 +205,43 @@ Processing my-project...
 
 Use `--no-clone` to skip this prompt and handle missing dependencies manually.
 
+### Fetch Missing Local Checkouts
+
+Clone missing local dependency directories without switching modes or rewriting `pyproject.toml`.
+
+By default, `fetch` looks at the current project's `[tool.uv.sources]` `path` entries. Pass a mode to also include that mode template's path entries. This is required when `pyproject.toml` still points at git URLs:
+
+```bash
+# Clone missing paths already listed in pyproject.toml
+uv-deps-switcher fetch
+
+# Also clone paths from the dev template
+uv-deps-switcher fetch dev
+
+# Clone external-mode destinations into ./EXTERNAL
+uv-deps-switcher fetch external --checkout-dest ./EXTERNAL
+```
+
+A destination is treated as missing when it does not exist, is an empty directory, or is otherwise not a usable checkout. Non-empty existing directories are left unchanged. Parent directories such as `./EXTERNAL` are created automatically.
+
+Git clone URL priority:
+1. `git` sources in `templating/` fragments, preferring `pyproject_template_release.toml_fragment`
+2. `git` sources already present in `pyproject.toml`
+3. The GitHub username fallback used by auto-clone (`https://github.com/<username>/<dest-folder>.git`)
+
+If a missing dependency has no usable URL, or a clone fails, `fetch` exits non-zero. Failed clones are cleaned up so a later retry is not blocked by a leftover partial directory.
+
+Fetch is recursive by default: after a checkout is present, missing local path dependencies of that repo are fetched too. Use `--no-recursive` to fetch only the requested project(s). `fetch external` needs `--checkout-dest` or `ACTIVE_DEV_PATH_PREFIX` (or an `ACTIVE_DEV` ancestor) so destination paths can be resolved.
+
+```bash
+uv-deps-switcher fetch --dry-run
+uv-deps-switcher fetch --yes
+uv-deps-switcher fetch --no-recursive
+uv-deps-switcher fetch --group main
+uv-deps-switcher fetch --all
+uv-deps-switcher fetch --repo pyPhoTimeline
+```
+
 ### Recursive Switching (dev-like modes)
 
 When switching to a dev-like mode (`dev`, `external`, or a custom mode whose template uses local `path =` entries), the tool also switches every cloned dependency repo to the same mode. This keeps all `pyproject.toml` files in the checkout tree pointing at the same local editable sources, avoiding uv conflicts such as a parent repo using `./EXTERNAL/PhoPyLSLhelper` while a nested repo still references `git+https://...`.
@@ -235,6 +276,10 @@ uv-deps-switcher dev --no-clone
 # Skip recursive switching of cloned dependency repos (dev-like modes only)
 uv-deps-switcher external --checkout-dest ./EXTERNAL --no-recursive
 
+# Clone missing local dependency checkouts without switching modes
+uv-deps-switcher fetch
+uv-deps-switcher fetch external --checkout-dest ./EXTERNAL
+
 # List available groups
 uv-deps-switcher list-groups
 ```
@@ -247,11 +292,15 @@ uv-deps-switcher list-groups
    - `ACTIVE_DEV` directory name
    - Or use `--workspace-root` to specify explicitly
 
-2. **Project Discovery**: Scans the workspace for projects containing:
+2. **Project Discovery**: Mode switching scans the workspace for projects containing:
    - `templating/pyproject_template_dev.toml_fragment`
    - `templating/pyproject_template_release.toml_fragment`
 
+   `fetch --all` / `--group` / `--repo` instead discovers workspace children that contain a `pyproject.toml`.
+
 3. **Template Application**: Replaces the `[tool.uv.sources]` section in each project's `pyproject.toml` with the content from the appropriate template file.
+
+4. **Fetch**: Resolves local destination paths, looks up git remotes, and clones missing checkouts without editing `pyproject.toml`.
 
 ## Example Template Files
 
@@ -274,6 +323,7 @@ phopylslhelper = { git = "https://github.com/CommanderPho/phopylslhelper.git" }
 ## Requirements
 
 - Python 3.10+
+- Git, for clone, fetch, and release-template inference from local checkouts
 - `tomli` (for Python < 3.11) or `tomllib` (built-in for Python 3.11+)
 - `jinja2` (for template rendering)
 

@@ -1,7 +1,7 @@
 [project]
 name = "uv-deps-switcher"
-version = "0.4.3"
-description = "Switch UV dependency sources between dev (local editable) and release (git) configurations across multiple projects"
+version = "0.5.0"
+description = "Switch UV dependency sources between dev (local editable) and release (git) configurations, and fetch missing local dependency checkouts"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
